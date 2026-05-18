@@ -20,6 +20,7 @@ from datetime import datetime
 from io import BytesIO
 from PIL import Image
 from openai import OpenAI, APIStatusError, APITimeoutError, APIConnectionError
+from psd_tools import PSDImage
 
 # ===================== 常量定义 =====================
 CONFIG_FILE = "config.json"
@@ -180,6 +181,28 @@ def image_to_bytes(image: Image.Image) -> BytesIO:
     buf.seek(0)
     return buf
 
+def create_psd_bytes(images: list, layer_names: list = None) -> BytesIO:
+    """将多张 PIL Image 合并为 PSD 文件（每张一个图层），返回 BytesIO。
+    兼容 Adobe Photoshop 打开。"""
+    if not images:
+        return BytesIO()
+
+    # 以最大尺寸作为画布
+    max_w = max(img.width for img in images)
+    max_h = max(img.height for img in images)
+
+    psd = PSDImage.new('RGBA', (max_w, max_h))
+
+    for i, img in enumerate(images):
+        img_rgba = img.convert("RGBA").resize((max_w, max_h), Image.LANCZOS)
+        name = layer_names[i] if layer_names and i < len(layer_names) else f"Layer {i + 1}"
+        psd.create_pixel_layer(img_rgba, name=name)
+
+    buf = BytesIO()
+    psd.save(buf)
+    buf.seek(0)
+    return buf
+
 def save_image_to_disk(img_data: bytes, prefix: str = "img") -> str:
     """将图片字节数据保存到 image/ 目录，返回相对路径"""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -301,7 +324,7 @@ def size_selector_component(label="图片尺寸", key_prefix="size"):
         return opts[choice]
 
 # ===================== 功能选项卡 =====================
-tab1, tab2, tab3, tab4 = st.tabs(["📝 文生图", "✂️ 图像编辑（遮罩）", "🔄 图像变体", "📋 历史记录"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["📝 文生图", "🎨 图片融合", "✏️ 提示词修改", "✂️ 图像编辑（遮罩）", "🔄 图像变体", "📋 历史记录"])
 
 # ---------- Tab1: 文生图 ----------
 with tab1:
@@ -370,6 +393,17 @@ with tab1:
                                 source="文生图",
                                 size=size
                             )
+                        # PSD 分层下载
+                        pil_images = [Image.open(BytesIO(d)) for d in all_images]
+                        layer_names = [f"Generated {i+1}" for i in range(len(pil_images))]
+                        psd_buf = create_psd_bytes(pil_images, layer_names)
+                        st.download_button(
+                            label="📥 下载PSD（分层）",
+                            data=psd_buf,
+                            file_name="generated_layers.psd",
+                            mime="application/octet-stream",
+                            key="psd_text2img"
+                        )
                         if len(all_images) < n:
                             st.warning(f"最终仅生成 {len(all_images)} 张图片，未达到设定数量 {n}，请检查 API 限制。")
                     else:
@@ -382,8 +416,166 @@ with tab1:
                 except Exception as e:
                     st.error(f"生成失败: {e}")
 
-# ---------- Tab2: 图像编辑（基于遮罩） ----------
+# ---------- Tab2: 图片融合 ----------
 with tab2:
+    st.subheader("多图融合")
+    st.caption("上传两张图片，通过提示词将内容、风格或元素融合在一起")
+    col_fuse1, col_fuse2 = st.columns(2)
+    with col_fuse1:
+        fuse_img1 = st.file_uploader("上传图片 1", type=["png", "jpg", "jpeg"], key="fuse_img1")
+    with col_fuse2:
+        fuse_img2 = st.file_uploader("上传图片 2", type=["png", "jpg", "jpeg"], key="fuse_img2")
+    fuse_prompt = st.text_area(
+        "融合提示词（描述如何融合两张图片）",
+        placeholder="例如：将图片1的人物放入图片2的场景中，保持自然光影效果",
+        height=80,
+        key="fuse_prompt"
+    )
+    size_fuse = size_selector_component("输出尺寸", "size_fuse")
+
+    if st.button("开始融合", type="primary", key="fuse_btn"):
+        if not fuse_img1 or not fuse_img2:
+            st.warning("请上传两张图片。")
+        elif not fuse_prompt.strip():
+            st.warning("请输入融合提示词。")
+        else:
+            with st.spinner("正在融合图片..."):
+                try:
+                    img1_pil = Image.open(fuse_img1).convert("RGBA")
+                    img2_pil = Image.open(fuse_img2).convert("RGBA")
+
+                    # 将两张图拼接为一张作为参考输入
+                    max_h = max(img1_pil.height, img2_pil.height)
+                    img1_resized = img1_pil.resize(
+                        (int(img1_pil.width * max_h / img1_pil.height), max_h), Image.LANCZOS)
+                    img2_resized = img2_pil.resize(
+                        (int(img2_pil.width * max_h / img2_pil.height), max_h), Image.LANCZOS)
+                    combined_w = img1_resized.width + img2_resized.width
+                    combined = Image.new("RGBA", (combined_w, max_h))
+                    combined.paste(img1_resized, (0, 0))
+                    combined.paste(img2_resized, (img1_resized.width, 0))
+
+                    combined_buf = BytesIO()
+                    combined.save(combined_buf, format="PNG")
+                    combined_buf.name = "combined.png"
+                    combined_buf.seek(0)
+
+                    response = handle_api_call_with_retry(
+                        client.images.edit,
+                        model=model_name,
+                        image=combined_buf,
+                        prompt=fuse_prompt.strip(),
+                        size=size_fuse,
+                        n=1,
+                        response_format="b64_json"
+                    )
+                    b64_result = response.data[0].b64_json
+                    img_bytes = base64.b64decode(b64_result)
+                    img_result = Image.open(BytesIO(img_bytes))
+                    st.image(img_result, caption="融合结果", use_container_width=True)
+                    buf = image_to_bytes(img_result)
+                    st.download_button("下载融合结果", data=buf, file_name="fused.png", mime="image/png")
+                    # PSD 分层下载
+                    psd_buf = create_psd_bytes(
+                        [img1_pil, img2_pil, img_result],
+                        ["Image 1", "Image 2", "Fused Result"]
+                    )
+                    st.download_button(
+                        "📥 下载PSD（原图+融合结果分层）",
+                        data=psd_buf,
+                        file_name="fused_layers.psd",
+                        mime="application/octet-stream",
+                        key="psd_fuse"
+                    )
+                    save_to_history(
+                        image_bytes=img_bytes,
+                        prompt=f"(图片融合) {fuse_prompt.strip()}",
+                        source="图片融合",
+                        size=size_fuse
+                    )
+                except APIStatusError as e:
+                    show_api_error(e)
+                except (APITimeoutError, APIConnectionError) as e:
+                    st.error(f"🌐 网络连接错误：{e}")
+                except Exception as e:
+                    st.error(f"融合失败: {e}")
+
+# ---------- Tab3: 提示词修改 ----------
+with tab3:
+    st.subheader("图片提示词修改")
+    st.caption("上传一张图片，通过提示词直接修改图片内容（无需遮罩）")
+    uploaded_modify = st.file_uploader("上传图片 (PNG/JPG)",
+                                       type=["png", "jpg", "jpeg"], key="modify_img")
+    modify_prompt = st.text_area(
+        "修改提示词（描述你想要的修改）",
+        placeholder="例如：把背景换成星空、给人物加上墨镜、将画面风格改为水彩画",
+        height=80,
+        key="modify_prompt"
+    )
+    size_modify = size_selector_component("输出尺寸", "size_modify")
+
+    if st.button("开始修改", type="primary", key="modify_btn"):
+        if not uploaded_modify:
+            st.warning("请上传一张图片。")
+        elif not modify_prompt.strip():
+            st.warning("请输入修改提示词。")
+        else:
+            with st.spinner("正在修改图片..."):
+                try:
+                    modify_img = Image.open(uploaded_modify).convert("RGBA")
+                    modify_buf = BytesIO()
+                    modify_img.save(modify_buf, format="PNG")
+                    modify_buf.name = "image.png"
+                    modify_buf.seek(0)
+
+                    response = handle_api_call_with_retry(
+                        client.images.edit,
+                        model=model_name,
+                        image=modify_buf,
+                        prompt=modify_prompt.strip(),
+                        size=size_modify,
+                        n=1,
+                        response_format="b64_json"
+                    )
+                    b64_result = response.data[0].b64_json
+                    img_bytes = base64.b64decode(b64_result)
+                    img_result = Image.open(BytesIO(img_bytes))
+
+                    col_before, col_after = st.columns(2)
+                    with col_before:
+                        st.image(modify_img, caption="原图", use_container_width=True)
+                    with col_after:
+                        st.image(img_result, caption="修改结果", use_container_width=True)
+
+                    buf = image_to_bytes(img_result)
+                    st.download_button("下载修改结果", data=buf, file_name="modified.png", mime="image/png")
+                    # PSD 分层下载
+                    psd_buf = create_psd_bytes(
+                        [modify_img, img_result],
+                        ["Original", "Modified"]
+                    )
+                    st.download_button(
+                        "📥 下载PSD（原图+修改结果分层）",
+                        data=psd_buf,
+                        file_name="modified_layers.psd",
+                        mime="application/octet-stream",
+                        key="psd_modify"
+                    )
+                    save_to_history(
+                        image_bytes=img_bytes,
+                        prompt=f"(提示词修改) {modify_prompt.strip()}",
+                        source="提示词修改",
+                        size=size_modify
+                    )
+                except APIStatusError as e:
+                    show_api_error(e)
+                except (APITimeoutError, APIConnectionError) as e:
+                    st.error(f"🌐 网络连接错误：{e}")
+                except Exception as e:
+                    st.error(f"修改失败: {e}")
+
+# ---------- Tab4: 图像编辑（基于遮罩） ----------
+with tab4:
     st.subheader("基于遮罩的局部编辑")
     st.markdown("上传**原图**和**遮罩图**（透明区域表示需要修改的部分），并描述期望的修改。")
     col_img, col_mask = st.columns(2)
@@ -409,14 +601,21 @@ with tab2:
                     if orig_img.size != mask_img.size:
                         st.warning("原图与遮罩尺寸不同，已自动调整遮罩尺寸。")
                         mask_img = mask_img.resize(orig_img.size, Image.LANCZOS)
-                    orig_uri = encode_image_to_data_uri(orig_img, "PNG")
-                    mask_uri = encode_image_to_data_uri(mask_img, "PNG")
+                    orig_buf = BytesIO()
+                    orig_img.save(orig_buf, format="PNG")
+                    orig_buf.name = "image.png"
+                    orig_buf.seek(0)
+
+                    mask_buf = BytesIO()
+                    mask_img.save(mask_buf, format="PNG")
+                    mask_buf.name = "mask.png"
+                    mask_buf.seek(0)
 
                     response = handle_api_call_with_retry(
                         client.images.edit,
                         model=model_name,
-                        image=orig_uri,
-                        mask=mask_uri,
+                        image=orig_buf,
+                        mask=mask_buf,
                         prompt=prompt_edit,
                         size=size_edit,
                         n=1,
@@ -428,6 +627,18 @@ with tab2:
                     st.image(img_result, caption="编辑结果", use_container_width=True)
                     buf = image_to_bytes(img_result)
                     st.download_button("下载编辑后图片", data=buf, file_name="edited.png", mime="image/png")
+                    # PSD 分层下载（原图 + 编辑结果）
+                    psd_buf = create_psd_bytes(
+                        [orig_img, img_result],
+                        ["Original", "Edited"]
+                    )
+                    st.download_button(
+                        "📥 下载PSD（原图+编辑结果分层）",
+                        data=psd_buf,
+                        file_name="edited_layers.psd",
+                        mime="application/octet-stream",
+                        key="psd_edit"
+                    )
                     # 存入本地及历史
                     save_to_history(
                         image_bytes=img_bytes,
@@ -442,11 +653,17 @@ with tab2:
                 except Exception as e:
                     st.error(f"编辑失败: {e}")
 
-# ---------- Tab3: 图像变体 ----------
-with tab3:
+# ---------- Tab5: 图像变体 ----------
+with tab5:
     st.subheader("根据已有图片生成相似变体")
+    st.caption("基于 images.edit 接口实现，通过提示词引导模型生成风格相似的变体")
     uploaded_var = st.file_uploader("上传参考图片 (PNG/JPG)",
                                     type=["png", "jpg", "jpeg"], key="var_img")
+    var_prompt = st.text_input(
+        "变体提示词（可选，留空则使用默认）",
+        placeholder="例如：生成一张风格相似但构图略有不同的变体",
+        key="var_prompt"
+    )
     size_var = size_selector_component("输出尺寸", "size_var")
     n_var = st.number_input("变体数量", min_value=1, max_value=4, value=1, key="n_var")
 
@@ -457,13 +674,20 @@ with tab3:
             with st.spinner("正在调用第三方 API 生成变体..."):
                 try:
                     base_img = Image.open(uploaded_var).convert("RGBA")
-                    img_uri = encode_image_to_data_uri(base_img, "PNG")
-                    all_images = []
+                    img_buf = BytesIO()
+                    base_img.save(img_buf, format="PNG")
+                    img_buf.name = "image.png"
+                    img_buf.seek(0)
 
+                    prompt_text = var_prompt.strip() if var_prompt.strip() else \
+                        "Generate a creative variation of this image. Keep the same subject and overall style, but introduce subtle differences in composition, lighting, or details."
+
+                    all_images = []
                     response = handle_api_call_with_retry(
-                        client.images.create_variation,
+                        client.images.edit,
                         model=model_name,
-                        image=img_uri,
+                        image=img_buf,
+                        prompt=prompt_text,
                         size=size_var,
                         n=n_var,
                         response_format="b64_json"
@@ -474,10 +698,12 @@ with tab3:
                     while len(all_images) < n_var:
                         remaining = n_var - len(all_images)
                         st.info(f"变体生成返回 {len(all_images)} 张，补全剩余 {remaining} 张...")
+                        img_buf.seek(0)
                         extra = handle_api_call_with_retry(
-                            client.images.create_variation,
+                            client.images.edit,
                             model=model_name,
-                            image=img_uri,
+                            image=img_buf,
+                            prompt=prompt_text,
                             size=size_var,
                             n=1,
                             response_format="b64_json"
@@ -496,13 +722,23 @@ with tab3:
                                 buf = image_to_bytes(img_out)
                                 st.download_button(f"下载变体 {idx+1}", data=buf,
                                                    file_name=f"variation_{idx+1}.png", mime="image/png")
-                            # 保存到历史（提示词用占位符）
                             save_to_history(
                                 image_bytes=img_data,
-                                prompt="(变体生成，基于上传图片)",
+                                prompt=f"(变体生成) {prompt_text}",
                                 source="图像变体",
                                 size=size_var
                             )
+                        # PSD 分层下载（参考图 + 所有变体）
+                        pil_images = [base_img] + [Image.open(BytesIO(d)) for d in all_images]
+                        layer_names = ["Reference"] + [f"Variation {i+1}" for i in range(len(all_images))]
+                        psd_buf = create_psd_bytes(pil_images, layer_names)
+                        st.download_button(
+                            "📥 下载PSD（原图+变体分层）",
+                            data=psd_buf,
+                            file_name="variation_layers.psd",
+                            mime="application/octet-stream",
+                            key="psd_var"
+                        )
                         if len(all_images) < n_var:
                             st.warning(f"最终仅生成 {len(all_images)} 张变体，未达到设定数量 {n_var}。")
                     else:
@@ -514,8 +750,8 @@ with tab3:
                 except Exception as e:
                     st.error(f"变体生成失败: {e}")
 
-# ---------- Tab4: 历史记录 ----------
-with tab4:
+# ---------- Tab6: 历史记录 ----------
+with tab6:
     st.subheader("📋 生成历史记录")
     if not st.session_state.history:
         st.info("暂无生成记录，开始生成图片后会自动保存到这里。")
@@ -569,7 +805,7 @@ with tab4:
 # ===================== 处理从历史记录跳转的预载逻辑 =====================
 # 编辑预载
 if "preload_edit_path" in st.session_state and st.session_state.preload_edit_path:
-    with tab2:
+    with tab4:
         if os.path.exists(st.session_state.preload_edit_path):
             st.info("📌 已从历史记录预载图片，请上传遮罩图完成编辑。")
             st.image(Image.open(st.session_state.preload_edit_path), caption="预载原图", use_container_width=True)
@@ -581,7 +817,7 @@ if "preload_edit_path" in st.session_state and st.session_state.preload_edit_pat
 
 # 变体预载
 if "preload_var_path" in st.session_state and st.session_state.preload_var_path:
-    with tab3:
+    with tab5:
         if os.path.exists(st.session_state.preload_var_path):
             st.info("📌 已从历史记录预载图片，如需生成变体，请使用「图像变体」选项卡中的上传控件（手动上传）。")
             st.image(Image.open(st.session_state.preload_var_path), caption="预载图片", use_container_width=True)
@@ -604,3 +840,11 @@ st.sidebar.info(
     "- 图像编辑与变体功能需要第三方服务支持对应端点，否则会报错。"
 )
 st.sidebar.caption("本地化增强版 v3.1：新增历史记录持久化，告别重启丢失")
+
+# ===================== 友情链接 =====================
+st.sidebar.markdown("---")
+st.sidebar.markdown(
+    "**🔗 友情链接**\n"
+    "- [XJB Token](https://xjbtoken.site/)\n"
+    "- [Sub Tisoz](https://sub.tisoz.com/)"
+)
